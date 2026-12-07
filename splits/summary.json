@@ -1,0 +1,22 @@
+{
+  "leak_free": true,
+  "n_groups": 342,
+  "n_images": 3655,
+  "radius_km": 13.0,
+  "seed": 0,
+  "splits": {
+    "test": {
+      "n_boxes": 483,
+      "n_groups": 34,
+      "n_images": 548,
+      "n_oil_images": 189
+    },
+    "train_val": {
+      "n_boxes": 2742,
+      "n_groups": 308,
+      "n_images": 3107,
+      "n_oil_images": 1176
+    }
+  },
+  "test_frac": 0.15
+}

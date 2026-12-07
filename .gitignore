@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+.DS_Store
+
+# Ultralytics outputs, and the dataset trees / weights it needs (all regenerable)
+datasets/
+runs/
+weights/
+*.cache
+*.pt
+*.onnx
+
+# NOTE: splits/ is intentionally tracked. The split/fold CSVs are tiny, store
+# image_path/xml_path relative to --data-root, and depend only on the manifest - so they
+# are portable and reproducible across machines.
