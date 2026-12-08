@@ -73,36 +73,59 @@ datasets/essd/fold_0/
   `/images/` for `/labels/` and the extension; the script refuses to finish if they differ.
 * Boxes are normalised from the VOC pixels (`--data-root` + `image_path`/`xml_path` come from
   the committed split CSV), so `labels/.../*.txt` can be sanity-checked against the XML by hand.
-* The DARTIS XMLs contain a few exact-duplicate `<object>` rows (7 in the test split, 14 in
-  train, 2 in val). They are copied verbatim; Ultralytics drops exact duplicate rows while
-  reading labels, which is why `yolo val` reports 476 instances for the 483 test boxes.
+* The DARTIS XMLs double a few objects. The converter drops exact duplicate rows, exactly as
+  Ultralytics does while reading labels, so the label files, the `boxes=` summary and the
+  instance counts in `yolo val` agree with each other (476 instances for the 483 test boxes).
 
 ## Step 2 — train and evaluate (GPU, one job per fold)
 
 ```
-sbatch /cluster/home/svmaddon/scripts/j22.sh        # array 0-4, 12 h each
+sbatch /cluster/home/svmaddon/scripts/j22.sh        # baseline: from scratch, imgsz 1024
+sbatch /cluster/home/svmaddon/scripts/j22_pre.sh    # the same + COCO-pretrained weights
 ```
 
-Each job trains on the `fold_$K` tree built from `splits/folds/fold_$K.csv` and then validates
-the shared `test` rows. Logs: `/cluster/home/svmaddon/scripts/logs/{outs,errs}/essd2_fold-*`.
+Both run array 0-4: each job trains on the `fold_$K` tree built from `splits/folds/fold_$K.csv`.
+Training validates on that fold's **val** split every epoch — that is the selection metric
+(`<TAG>/fold_$K/results.csv`, `<TAG>/fold_$K/results.png`). The shared 548-image **test** split is
+scored only when you ask for it (`EVAL_TEST=1`), so it stays a held-out report instead of slowly
+becoming a second validation set. Logs:
+`/cluster/home/svmaddon/scripts/logs/{outs,errs}/essd2_fold*.out`.
+
+| knob | default | why |
+|---|---|---|
+| `IMGSZ` | 1024 | a median 36 px target becomes ~58 px. A bigger `imgsz` does **not** drop samples — every chip is still seen once per epoch — it only costs compute and memory |
+| `EPOCHS` / `PATIENCE` | 100 / 20 | val curves peak near epoch 60 and the tail only overfits, so stop early |
+| `CACHE` | `ram` | every chip is decoded once (~2.5 GB at 1024) instead of every epoch |
+| `WORKERS` | 4 | 2 loaders x 4 = 8 = `--cpus-per-task`, no oversubscription |
+| `AMP` | `False` | keeps the ablations numerically identical (and the AMP check wants `yolo11n.pt`) |
+| `EVAL_TEST` | `0` | test is **not** scored by default; `EVAL_TEST=1` scores it once and writes `test_metrics.json` (`mAP50`, `mAP50-95`, P/R at max-F1, F1, instance counts, speed) next to the plots |
+| augmentation | off | mosaic/scale/rotate would shrink 36 px boxes below a stride; only hflip is kept |
+
+`TAG`/`MODEL`/`IMGSZ`/`EPOCHS`/`BATCH`/… are environment overrides, so any variant runs without
+editing a file, and every ablation writes its own root instead of overwriting an earlier result:
+
+```
+sbatch --export=ALL,TAG=i1280,IMGSZ=1280 /cluster/home/svmaddon/scripts/j22.sh
+```
 
 ```
 $RUNS = /cluster/projects/nn8106k/svm/runs/obj_det_2
-  fold_$K/weights/best.pt    the checkpoint (best fitness = 0.1*mAP50 + 0.9*mAP50-95)
-  fold_$K/results.csv        per-epoch losses and metrics
-  fold_$K/                 val plots for the val split (PR curve, confusion matrix, batches)
-  fold_${K}_test/           the same for the test split
+  <TAG>/fold_$K/weights/best.pt   the checkpoint (best fitness = 0.1*mAP50 + 0.9*mAP50-95)
+  <TAG>/fold_$K/results.csv       per-epoch losses and metrics - the training curves
+  <TAG>/fold_$K/results.png       the same, plotted, plus PR / F1 / P / R and confusion plots
+  <TAG>/fold_${K}_test/           test-split plots + test_metrics.json (written only with EVAL_TEST=1)
+  fold_$K/                        the earlier 640 px from-scratch baseline, kept for reference
 ```
 
 Local equivalent (any machine with `ultralytics` installed):
 
 ```
 yolo detect train model=yolo11n.yaml data=datasets/essd/fold_0/essd_fold_0.yaml \
-    imgsz=640 epochs=100 batch=8 device=0 \
+    imgsz=1024 epochs=100 patience=20 batch=8 device=0 cache=ram \
     mosaic=0.0 scale=0.0 translate=0.0 degrees=0.0 shear=0.0 perspective=0.0 \
     flipud=0.0 fliplr=0.5 hsv_h=0.0 hsv_s=0.0 hsv_v=0.0
 yolo detect val model=runs/detect/train/weights/best.pt \
-    data=datasets/essd/fold_0/essd_fold_0.yaml split=test
+    data=datasets/essd/fold_0/essd_fold_0.yaml split=test imgsz=1024
 ```
 
 ## Metrics
@@ -122,8 +145,8 @@ pass explicit values to `val` to score a different operating point.
 ## Inspecting predictions
 
 After a fold has trained, `src/inspect_predictions.ipynb` draws ground truth (green) and
-predictions (red, with the score) on a handful of `test` chips. `FOLD` picks the checkpoint
-(`$RUNS/fold_K/weights/best.pt`) and the matching `splits/folds/fold_K.csv`; the chips are
+predictions (red, with the score) on a handful of `test` chips. `TAG`/`FOLD` pick the run
+(`$RUNS/$TAG/fold_K/weights/best.pt`) and the matching `splits/folds/fold_K.csv`; the chips are
 letterboxed to the `imgsz` read back from that run's `args.yaml`. Its last cell scores exactly the
 drawn chips with Ultralytics' own validator — a `val:` text file is an image list — so those
 numbers come from the same NMS/AP code as `yolo val` (it needs the step-1 tree under
@@ -136,13 +159,22 @@ targets below one feature stride. Only horizontal flip is kept, which is exact f
 chips (`degrees=0, translate=0, shear=0, perspective=0, flipud=0, hsv_*=0`). Re-enable mosaic
 or scale only if you accept that the boxes become smaller than the stride.
 
-## Pretrained weights (later)
+## Pretrained weights
 
-`yolo11n.yaml` trains from scratch and needs no download. For COCO-pretrained weights:
-download `yolo11n.pt` **once on a node with internet** (compute nodes are offline), put it in
-the project (e.g. `weights/yolo11n.pt`) and set `MODEL=<that path>` in `j22.sh`. With a local
-`yolo11n.pt` present you may also set `amp=True`: Ultralytics' AMP check looks for that file
-and would otherwise try to download it.
+`j22_pre.sh` is the pretrained ablation: identical to `j22.sh`, only `MODEL` differs
+(`$PROJECT/weights/yolo11n.pt`, `TAG=i1024pre`). Download the weights **once on a node with
+internet** (compute nodes are offline):
+
+```
+cd /cluster/projects/nn8106k/svm/obj_det_2 && mkdir -p weights
+python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"    # drops yolo11n.pt in the cwd
+mv yolo11n.pt weights/
+```
+
+Nothing else changes: the chips are grayscale JPEGs and Ultralytics reads them as 3-channel BGR by
+replication, so 3-channel COCO weights apply without touching the dataset. (`single_cls` is not
+needed — the dataset already has `nc: 1`.) With a local `yolo11n.pt` present you may also set
+`AMP=True`; the AMP check looks for that file and would otherwise try to download it.
 
 ## Layout
 

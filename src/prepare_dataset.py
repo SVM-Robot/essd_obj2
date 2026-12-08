@@ -40,14 +40,23 @@ def _stem(sample_id: str) -> str:
 
 
 def _label_lines(boxes: list[tuple[float, float, float, float]], width: int, height: int) -> list[str]:
-    """VOC pixel boxes -> Ultralytics ``cls cx cy w h`` lines, every value in ``[0, 1]``."""
-    lines = []
+    """VOC pixel boxes -> Ultralytics ``cls cx cy w h`` lines, every value in ``[0, 1]``.
+
+    Exact duplicate rows are dropped (the DARTIS XMLs double a few objects): Ultralytics removes
+    exact duplicates itself while reading labels, so writing them only makes the files disagree
+    with the instance counts `yolo val` reports.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
     for x1, y1, x2, y2 in boxes:
         cx = min(max((x1 + x2) / 2 / width, 0.0), 1.0)
         cy = min(max((y1 + y2) / 2 / height, 0.0), 1.0)
         w = min(max((x2 - x1) / width, 0.0), 1.0)
         h = min(max((y2 - y1) / height, 0.0), 1.0)
-        lines.append(f"{CLASS_INDEX} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}\n")
+        row = f"{CLASS_INDEX} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}"
+        if row not in seen:  # dedup on the written values, exactly what Ultralytics compares
+            seen.add(row)
+            lines.append(row + "\n")
     return lines
 
 
@@ -75,11 +84,11 @@ def convert_fold(rows: list[dict], data_root: Path, fold_dir: Path, copy: bool =
                 target.symlink_to(source)
 
         boxes = read_voc_boxes(data_root / row["xml_path"] if row["xml_path"] else None)
-        label = fold_dir / "labels" / split / f"{stem}.txt"
-        label.write_text("".join(_label_lines(boxes, width, height)))
+        lines = _label_lines(boxes, width, height)
+        (fold_dir / "labels" / split / f"{stem}.txt").write_text("".join(lines))
 
         counts[split]["images"] += 1
-        counts[split]["boxes"] += len(boxes)
+        counts[split]["boxes"] += len(lines)
     return counts
 
 

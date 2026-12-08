@@ -94,3 +94,15 @@ def test_yaml_describes_the_tree(tmp_path):
     assert f"path: {out.resolve()}" in text
     for key in ("train: images/train", "val: images/val", "test: images/test", "names: [oil]", "nc: 1"):
         assert key in text
+
+
+def test_exact_duplicate_boxes_are_written_once(tmp_path):
+    """The DARTIS XMLs double a few objects; Ultralytics removes exact duplicates, so we do too."""
+    rows, root = _fixture(tmp_path)
+    box = OBJECT.format(x1=300, y1=300, x2=340, y2=320)
+    (root / "oil" / "water" / "ow-0001.xml").write_text(XML.format(w=640, h=640, objects=box + box))
+    out = tmp_path / "out"
+    counts = convert_fold(rows, root, out)
+
+    assert counts["train"] == {"images": 1, "boxes": 1}  # the doubled object counts once
+    assert len((out / "labels" / "train" / "oil_water_ow-0001.txt").read_text().splitlines()) == 1
